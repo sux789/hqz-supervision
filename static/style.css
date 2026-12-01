@@ -10,7 +10,8 @@ body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
 /* 顶栏 */
 .topbar { display: flex; align-items: center; gap: 12px; padding: 10px 16px;
           background: #2f5d3a; color: #fff; }
-.topbar .page-name { font-weight: 600; font-size: 16px; }
+.topbar .page-name { font-weight: 600; font-size: 16px; min-width: 0;
+                     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .topbar .muted { color: rgba(255,255,255,.75); }
 .topbar a.btn { text-decoration: none; }
 
@@ -51,7 +52,17 @@ body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
 .wb-item { background: #fff; border: 1px solid #e3e7ea; border-radius: 10px; padding: 14px 16px;
            display: flex; align-items: center; gap: 12px; cursor: pointer; }
 .wb-item:hover { border-color: #2f5d3a; }
-.wb-item .wb-name { font-weight: 600; }
+.wb-item .wb-name { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+
+/* 手机窄屏（≤480px）：工作簿卡片改两行，避免长文件名把「导出/打开」挤出视口 */
+@media (max-width: 520px) {
+  .wb-item { flex-wrap: wrap; row-gap: 8px; }
+  .wb-item .spacer { display: none; }
+  .wb-item .btn.ghost { margin-left: auto; }
+  .topbar { gap: 8px; padding: 10px 12px; }
+  .topbar .btn { padding: 6px 10px; flex: 0 0 auto; white-space: nowrap; }
+  #whoami { max-width: 60px; flex: 0 1 auto; }
+}
 
 /* 网格 */
 .grid-wrap { padding: 0 16px 30px; }
@@ -197,7 +208,7 @@ textarea#syncBaiduToken { font-family: ui-monospace, Menlo, monospace; font-size
                    font-size: 15px; width: 100%; box-sizing: border-box; }
 .pwd-btns { display: flex; gap: 10px; margin-top: 2px; }
 .pwd-btns .btn { flex: 1; }
-#whoami { cursor: pointer; white-space: nowrap; text-decoration: underline dotted; text-underline-offset: 3px; }
+#whoami { white-space: nowrap; max-width: 96px; overflow: hidden; text-overflow: ellipsis; }
 
 /* ── v0.24：危险操作确认弹层（C13）─────────────────────────────
    刻意不用 window.prompt —— Android WebView 默认不实现 onJsPrompt，

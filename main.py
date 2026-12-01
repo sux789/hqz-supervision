@@ -8,15 +8,14 @@
 - `param_parser.py` / `flow_parser.py` / `flow_config.py` / `flow_tpl.py`：解析积木
 
 约束：C01 参数驱动 / C02 参数语法 / C03 不影响其他业务（本地 127.0.0.1:8720）
-     C04 通用无调查业务 / C05 账号（雷华雄 admin）/ C06 水印日期不参数化
+     C04 通用无调查业务 / C05 账号统一到 forest-data（本应用只读登录态）/ C06 水印日期不参数化
      C07 相片不落服务器（App 存系统相册 / 浏览器下载，前端仅记录文件名提示）
 启动：python main.py  →  http://127.0.0.1:8720
 """
-import base64
 import hashlib
-import hmac
 import io
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -24,16 +23,16 @@ import threading
 import traceback
 import uuid
 from datetime import datetime, timedelta
-from functools import wraps
 from pathlib import Path
 
 import openpyxl
 from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
 from flask import (Blueprint, Flask, abort, jsonify, redirect, render_template,
-                   request, send_file, session, url_for)
+                   request, send_file, url_for)
 from werkzeug.exceptions import HTTPException
 
+import sup_auth
 import flow_config
 import flow_hit
 import flow_judge
@@ -125,9 +124,8 @@ def _add_col(con, table, col, decl):
 def init_db():
     con = db()
     con.executescript('''
-        CREATE TABLE IF NOT EXISTS users(
-            username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, role TEXT NOT NULL,
-            pwd_ver INTEGER NOT NULL DEFAULT 1);
+        -- 账号表已废弃（v0.56）：统一使用 forest-data 的 forest_web.db。
+        -- 老库里的 users 表保留不删（数据不破坏），但本应用不再读写它。
         CREATE TABLE IF NOT EXISTS workbooks(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL, sheet_name TEXT NOT NULL,
@@ -230,10 +228,6 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_flow_att
             ON flow_att(workbook_id, row_idx, flow_sheet, step_no, rec_no);
     ''')
-    # 轻量迁移：v0.21 前建的 users 表无 pwd_ver 列（改密码令旧令牌失效用）
-    ucols = {r[1] for r in con.execute('PRAGMA table_info(users)')}
-    if 'pwd_ver' not in ucols:
-        _add_col(con, 'users', 'pwd_ver', 'INTEGER NOT NULL DEFAULT 1')
     # 轻量迁移：v0.23 前建的 workbooks 无 key_column 列（唯一键列名，C11）
     wcols = {r[1] for r in con.execute('PRAGMA table_info(workbooks)')}
     if 'key_column' not in wcols:
@@ -268,12 +262,6 @@ def init_db():
         _add_col(con, 'photo_sync', 'kind', "TEXT NOT NULL DEFAULT 'photo'")
     if 'orig_size' not in cols:
         _add_col(con, 'photo_sync', 'orig_size', 'INTEGER NOT NULL DEFAULT 0')
-    if not con.execute('SELECT 1 FROM users').fetchone():
-        # 列名必须写全：v0.21 给 users 加了 pwd_ver 列之后，原来那句 `VALUES(?,?,?)`
-        # 只给 3 个值 —— **全新库首启时会报 "table users has 4 columns but 3 values"**。
-        con.execute(
-            'INSERT INTO users(username,password_hash,role,pwd_ver) VALUES(?,?,?,1)',
-            ('雷华雄', hashlib.sha256('lhx123'.encode()).hexdigest(), 'admin'))
     # settings 非密钥默认值预置（真实 AK/SK / 百度凭证由一次性脚本写入，不进代码）
     for k, v in {**sync_cloud.SYNC_DEFAULTS, **sync_cloud.VIDEO_DEFAULTS, **sync_cloud.PHOTO_DEFAULTS}.items():
         con.execute('INSERT OR IGNORE INTO settings(key, value) VALUES(?,?)', (k, v))
@@ -281,101 +269,22 @@ def init_db():
     con.close()
 
 
-# ── 长期令牌（v0.15）──────────────────────────────────────────────
-# 背景：系统相机是独立 Activity，会把 WebView 顶到后台甚至让进程被杀；此时
-# WebView 的 cookie 可能尚未落盘 → 回来页面重载变"未登录"。令牌存 localStorage
-# （写入即持久）+ 随每个请求带 X-Sup-Token，彻底摆脱 cookie 落盘时序问题。
-
-_TOKEN_DAYS = 3650      # 10 年：App 登录后长期保存（改密码会令旧令牌立即失效）
-
-
-def _token_secret() -> bytes:
-    return b'hqz-supervision-token-v1'
-
-
-def make_token(user: str, ver: int = 1, days: int = _TOKEN_DAYS) -> str:
-    """令牌 = base64(user|密码版本|过期时间|签名)。
-
-    带"密码版本"是为了让**改密码后旧令牌立即失效**（v0.21）：令牌无状态，无法逐条吊销，
-    改密码时把 users.pwd_ver +1，旧令牌校验时版本对不上即拒绝。
-    """
-    exp = int(datetime.now().timestamp()) + days * 86400
-    payload = f'{user}|{int(ver)}|{exp}'
-    sig = hmac.new(_token_secret(), payload.encode(), hashlib.sha256).hexdigest()[:32]
-    return b64e(f'{payload}|{sig}'.encode())
-
-
-def verify_token(tok: str):
-    """→ (用户名, 密码版本) 或 None（签名不符/过期/格式错）。"""
-    try:
-        parts = b64d(tok).decode().rsplit('|')
-        if len(parts) == 3:            # 旧格式（v0.21 前，无密码版本）：按当前版本直接接受，避免升级即被登出
-            user, exp, sig = parts
-            if not hmac.compare_digest(
-                    hmac.new(_token_secret(), f'{user}|{exp}'.encode(), hashlib.sha256).hexdigest()[:32], sig):
-                return None
-            if int(exp) < datetime.now().timestamp():
-                return None
-            return user, None
-        user, ver, exp, sig = parts
-        if not hmac.compare_digest(
-                hmac.new(_token_secret(), f'{user}|{ver}|{exp}'.encode(), hashlib.sha256).hexdigest()[:32], sig):
-            return None
-        if int(exp) < datetime.now().timestamp():
-            return None
-        return user, int(ver)
-    except Exception:
-        return None
-
-
-def b64e(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).decode().rstrip('=')
-
-
-def b64d(tok: str) -> bytes:
-    return base64.urlsafe_b64decode(tok + '=' * (-len(tok) % 4))
+# ── 统一账号（v0.56）──────────────────────────────────────────────
+# 账号/登录/改密/停用全部在 forest-data（森林门户 /forest/login）；
+# 本应用只读登录态（session["user_id"] + forest_web.db），不写 session、不签发令牌。
+# 这样改角色、停用、账号过期立即生效，也不会出现"门户登出了本应用还登着"。
 
 
 def auth_user():
-    """当前登录用户：优先 session，其次 X-Sup-Token / ?token= 。→ (user, role) 或 (None, None)"""
-    if session.get('user'):
-        return session['user'], session.get('role')
-    tok = request.headers.get('X-Sup-Token') or request.args.get('token') or ''
-    if not tok:
+    """→ (用户名, 角色) 或 (None, None)。身份唯一来源 forest_web.db。"""
+    u = sup_auth.current_user()
+    if not u:
         return None, None
-    parsed = verify_token(tok)
-    if not parsed:
-        return None, None
-    user, ver = parsed
-    con = db()
-    row = con.execute('SELECT role, pwd_ver FROM users WHERE username=?', (user,)).fetchone()
-    con.close()
-    if not row:
-        return None, None
-    if ver is not None and int(row['pwd_ver'] or 1) != ver:   # 改过密码 → 旧令牌失效（旧格式令牌不做版本校验）
-        return None, None
-    return user, row['role']
+    return u['username'], u['role']
 
 
-def login_required(f):
-    @wraps(f)
-    def wrap(*a, **kw):
-        if not auth_user()[0]:
-            return jsonify(error='未登录'), 401
-        return f(*a, **kw)
-    return wrap
-
-
-def admin_required(f):
-    @wraps(f)
-    def wrap(*a, **kw):
-        user, role = auth_user()
-        if not user:
-            return jsonify(error='未登录'), 401
-        if role != 'admin':
-            return jsonify(error='需要管理员权限'), 403
-        return f(*a, **kw)
-    return wrap
+login_required = sup_auth.login_required
+admin_required = sup_auth.admin_required
 
 
 @bp.errorhandler(Exception)
@@ -422,122 +331,65 @@ def api_admin_logs():
 
 @bp.route('/')
 def index():
-    if not session.get('user'):
-        return render_template('index.html', user=None)
-    return render_template('index.html', user=session['user'], role=session.get('role'))
+    u = sup_auth.current_user()
+    return render_template('index.html', user=(u or {}).get('username', ''),
+                           role=(u or {}).get('role', ''),
+                           login_url=sup_auth.login_url())
 
 
 @bp.route('/admin')
 def admin_page():
-    if not session.get('user'):
-        # 未登录：带着 next=admin 回登录页，登录后由前端送回 /admin（否则会停在 App 首页）
-        return redirect(url_for('sup.index', next='admin'))
-    if session.get('role') != 'admin':
-        return redirect(url_for('sup.index'))     # 已登录但非管理员：不提示、直接回 App
-    return render_template('admin.html', user=session['user'])
+    u = sup_auth.current_user()
+    if u is None:
+        # 未登录：带 next=… 去森林门户，登录后回到本页（不会停在 App 首页）
+        return redirect(sup_auth.login_url((request.script_root or '') + '/admin'))
+    if u['role'] != 'admin':
+        return redirect((request.script_root or '') + '/')     # 已登录但非管理员：回 App
+    return render_template('admin.html', user=u['username'])
 
 
 # ────────────────────────── 认证 API ──────────────────────────
+# 登录/改密/用户管理全部在 forest-data；旧接口保留可读 JSON（410），
+# 避免旧 WebView 缓存里的 app.js 拿到 404 HTML 报 "is not valid JSON"。
+
 
 @bp.route('/api/login', methods=['POST'])
 def api_login():
-    data = request.get_json(force=True)
-    username = (data.get('username') or '').strip()
-    password = data.get('password') or ''
-    con = db()
-    row = con.execute('SELECT * FROM users WHERE username=?', (username,)).fetchone()
-    con.close()
-    if not row or row['password_hash'] != hashlib.sha256(password.encode()).hexdigest():
-        return jsonify(error='用户名或密码错误'), 401
-    session.permanent = True          # 30 天持久会话（见 create_app 注释）
-    session['user'] = row['username']
-    session['role'] = row['role']
-    # 返回 user：登录是 fetch 静默完成（页面不刷新），前端需回写 #whoami 的 data-user，
-    # 否则验收联动/{{拍照人}} 拿到的用户名为空（v0.8.2 修复）
-    return jsonify(ok=True, role=row['role'], user=row['username'],
-                   token=make_token(row['username'], row['pwd_ver'] or 1))
-
-
-def _set_password(con, username: str, new_pwd: str) -> int:
-    """写入新密码哈希并把 pwd_ver +1（旧令牌随之失效）；返回新的 pwd_ver。"""
-    con.execute('UPDATE users SET password_hash=?, pwd_ver=pwd_ver+1 WHERE username=?',
-                (hashlib.sha256(new_pwd.encode()).hexdigest(), username))
-    row = con.execute('SELECT pwd_ver, role FROM users WHERE username=?', (username,)).fetchone()
-    con.commit()
-    return int(row['pwd_ver'] or 1)
-
-
-def _pwd_error(new_pwd: str):
-    if not new_pwd or len(new_pwd) < 4:
-        return '新密码至少 4 位'
-    if len(new_pwd) > 64:
-        return '新密码过长'
-    return None
+    return jsonify(error='登录已统一到森林门户，请重新打开应用或点「去登录」',
+                   login_url=sup_auth.login_url()), 410
 
 
 @bp.route('/api/password', methods=['POST'])
-@login_required
 def api_change_password():
-    """本人修改自己的密码（v0.21）：需验证原密码；成功后返回新令牌（当前设备免重登）。"""
-    user, _role = auth_user()
-    data = request.get_json(force=True) or {}
-    old_pwd = data.get('old_password') or ''
-    new_pwd = (data.get('new_password') or '').strip()
-    err = _pwd_error(new_pwd)
-    if err:
-        return jsonify(error=err), 400
-    con = db()
-    try:
-        row = con.execute('SELECT password_hash FROM users WHERE username=?', (user,)).fetchone()
-        if not row or row['password_hash'] != hashlib.sha256(old_pwd.encode()).hexdigest():
-            return jsonify(error='原密码不正确'), 403
-        ver = _set_password(con, user, new_pwd)
-        return jsonify(ok=True, token=make_token(user, ver))
-    finally:
-        con.close()
+    return jsonify(error='密码统一在森林门户修改（forest.bibook.top/forest）'), 410
 
 
-@bp.route('/admin/api/users', methods=['GET'])
-@admin_required
+@bp.route('/admin/api/users', methods=['GET', 'POST'])
 def admin_users():
-    """用户列表（管理员）：姓名 / 角色（不返回任何密码信息）。"""
-    con = db()
-    rows = con.execute('SELECT username, role FROM users ORDER BY role DESC, username').fetchall()
-    con.close()
-    return jsonify(users=[{'username': r['username'], 'role': r['role']} for r in rows])
+    return jsonify(error='账号已统一到森林门户，请在门户后台管理'), 410
 
 
 @bp.route('/admin/api/users/<path:username>/password', methods=['POST'])
-@admin_required
 def admin_set_password(username):
-    """管理员为他人重置密码（无需原密码）；被改者旧令牌立即失效，需用新密码重新登录。"""
-    new_pwd = ((request.get_json(force=True) or {}).get('new_password') or '').strip()
-    err = _pwd_error(new_pwd)
-    if err:
-        return jsonify(error=err), 400
-    con = db()
-    try:
-        if not con.execute('SELECT 1 FROM users WHERE username=?', (username,)).fetchone():
-            return jsonify(error=f'用户不存在：{username}'), 404
-        _set_password(con, username, new_pwd)
-        return jsonify(ok=True, username=username)
-    finally:
-        con.close()
+    return jsonify(error='账号已统一到森林门户，请在门户后台改密'), 410
 
 
 @bp.route('/api/me', methods=['GET'])
 def api_me():
-    """当前登录身份（页面重载后用令牌恢复用户名，供 {{拍照人}} / 验收联动使用）。"""
-    user, role = auth_user()
-    if not user:
-        return jsonify(error='未登录'), 401
-    return jsonify(user=user, role=role)
+    """当前登录身份。未登录也回 200（user=None + login_url），前端据此显示登录入口。"""
+    u = sup_auth.current_user()
+    if not u:
+        return jsonify(user=None, login_url=sup_auth.login_url())
+    return jsonify(user=u['username'], display_name=u['display_name'],
+                   role=u['role'], is_admin=bool(u['is_admin']),
+                   login_url=sup_auth.login_url(), logout_url=sup_auth.logout_url())
 
 
 @bp.route('/api/logout', methods=['POST'])
 def api_logout():
-    session.clear()
-    return jsonify(ok=True)
+    # 不碰 session：清 cookie 由 forest-data 的 /forest/logout 统一做，
+    # 本应用只回地址，避免写出 Path=/supervision 的同名 cookie。
+    return jsonify(ok=True, logout_url=sup_auth.logout_url())
 
 
 # ────────────────────────── 工作簿 API ──────────────────────────
@@ -1749,7 +1601,7 @@ def api_save_row(wid, ridx):
             hi = headers.index(kc) if kc in headers else -1
             xiaoban = '' if hi < 0 else str(old_row[hi] or '').strip()
             now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-            op = session.get('user') or ''
+            op = auth_user()[0] or ''
             con.executemany(
                 'INSERT INTO accept_logs(workbook_id,row_idx,xiaoban,field,old_value,new_value,operator,created_at)'
                 ' VALUES(?,?,?,?,?,?,?,?)',
@@ -2407,9 +2259,8 @@ def admin_filter_options(wid):
     """
     con = db()
     r = con.execute('SELECT headers, rows, config FROM workbooks WHERE id=?', (wid,)).fetchone()
-    users = [x['username'] for x in
-             con.execute('SELECT username FROM users ORDER BY role DESC, username')]
     con.close()
+    users = [name for name, _role in sup_auth.list_users()]
     if not r:
         abort(404)
     headers = json.loads(r['headers'])
@@ -2828,33 +2679,50 @@ def admin_track_dl(name):
     return send_file(path, as_attachment=True, download_name=path.name)
 
 
-def create_app(prefix=''):
+def create_app(prefix='', test_config=None):
     """Flask 工厂。gateway 约定 create_app(prefix=spec['prefix'])；
     本地预览 prefix=''（路由在根路径）。
     注意：gateway DispatcherMiddleware 已设 SCRIPT_NAME 剥前缀，路由不挂 url_prefix
-    （否则双重前缀 404）；static 用默认 /static 规则（剥离后正好命中）；
-    prefix 仅用于 session cookie 限定。
+    （否则双重前缀 404）；static 用默认 /static 规则（剥离后正好命中）。
+
+    统一账号（v0.56）：SECRET_KEY 复用 forest-data 的 .secret_key，同域共享 session
+    cookie；本应用只读不写，且 **刻意不设 APPLICATION_ROOT** —— 它会把 session cookie
+    写到 Path=/supervision，与 forest-data 的 Path=/ 同名遮蔽（H9：登出不掉、换号串号）。
     """
     app = Flask(__name__)
-    app.secret_key = 'hqz-supervision-local-preview-key'
-    # 会话长期有效（v0.13.2）：系统相机/相册等外部 Activity 会短暂顶掉 WebView，
-    # 若 cookie 是"会话级"，WebView 重启即丢 → 页面重载后要求重新登录（2026-09-13 实机反馈）。
-    # 改为 30 天持久 cookie；生产（有 prefix）额外开启 Secure。
-    app.permanent_session_lifetime = timedelta(days=30)
+    forest_secret, forest_db = sup_auth.forest_settings(app.instance_path)
+    app.config.from_mapping(
+        SECRET_KEY=forest_secret,
+        FOREST_DB=forest_db,
+        # 本地调试免登录（线上不设 SUP_LOCAL_USER；网关下永远走 forest-data）
+        LOCAL_DEV_USER=os.environ.get('SUP_LOCAL_USER', ''),
+        # 只读 forest-data 的登录态：cookie 必须落在根路径，并且不允许本应用续期/改写
+        SESSION_COOKIE_SAMESITE='Lax',
+        SESSION_COOKIE_PATH='/',
+        SESSION_REFRESH_EACH_REQUEST=False,
+        PERMANENT_SESSION_LIFETIME=timedelta(days=30),
+    )
+    if test_config:
+        app.config.update(test_config)
+    if not forest_db:
+        app.logger.warning('未找到 forest-data 的 forest_web.db；登录态无法校验（本地调试可设 SUP_FOREST_DB）')
+
     if prefix:
+        # 只限定 https；不设 APPLICATION_ROOT（理由见 docstring）
         app.config['SESSION_COOKIE_SECURE'] = True
-        app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+        app.config['PREFERRED_URL_SCHEME'] = 'https'
 
     @app.after_request
     def _no_cache_html(resp):
         # HTML 不缓存：发版后浏览器必须拿新页面（静态资源 /static 不受限，正常缓存）
         if resp.mimetype == 'text/html':
             resp.headers['Cache-Control'] = 'no-cache'
+        # 清历史残留：v0.55 及以前把 session cookie 写在 Path=/supervision，
+        # 与 forest-data 的 Path=/ 同名。浏览器"最长路径优先"→ 登出不掉、换账号串号。
+        if prefix:
+            resp.delete_cookie('session', path=prefix, secure=True, samesite='Lax')
         return resp
 
-    if prefix:
-        app.config['APPLICATION_ROOT'] = prefix      # session cookie 限定本应用前缀
-        app.config['PREFERRED_URL_SCHEME'] = 'https'
     app.register_blueprint(bp)
     return _EmptyPathFix(app)
 

@@ -29,6 +29,7 @@ import sqlite3 as _sq  # noqa: E402
 import main as _M  # noqa: E402
 
 from main import UPLOAD_DIR, ParamError, create_app, parse_workbook_storage  # noqa: E402
+from forest_fixture import config as forest_config, login as forest_login  # noqa: E402
 
 DATA = BASE / 'data'
 ADMIN = ('雷华雄', 'lhx123')      # 文档记载的管理员
@@ -230,7 +231,7 @@ else:
 
 # ── C. HTTP 完整链路 ────────────────────────────────────────
 print('\n=== C. HTTP 完整链路（Flask test_client）===')
-app = create_app()
+app = create_app(test_config=forest_config())
 # 两个身份必须用**两个独立 client**：Flask test_client 自带 cookie jar，
 # 而 auth_user() 优先读 session、X-Sup-Token 只是后备 —— 同一 client 先后登录
 # 会让后登录者的 session 覆盖前者，导致"管理员"请求被判成普通用户。
@@ -240,8 +241,9 @@ CREATED = []                # 测试期间新建的工作簿 id，跑完统一 p
 
 
 def login(cli, user, pwd):
-    r = cli.post('/api/login', json={'username': user, 'password': pwd})
-    return r.status_code, (r.get_json() or {}).get('token', '')
+    """统一账号（v0.56）：登录态来自 forest-data，测试只写 session["user_id"]。"""
+    forest_login(cli, user)
+    return 200, 'session'
 
 
 _code, TA = login(ca, *ADMIN)
@@ -550,11 +552,11 @@ else:
                               headers=HA).get_json() or {}).get('fields')
                 ok('E13 未声明「导出筛选」→ 空清单', fo2 == [], str(fo2))
 
-            # /admin 跳转（v0.25）：未登录带回 next=admin；非管理员回 App
+            # /admin 跳转（v0.56）：未登录去森林门户并带回 next=/admin；非管理员回 App
             cn = app.test_client()          # 全新的未登录 client
             r1 = cn.get('/admin')
-            ok('E14 未登录访问 /admin → 302 且带 next=admin',
-               r1.status_code == 302 and 'next=admin' in (r1.headers.get('Location') or ''),
+            ok('E14 未登录访问 /admin → 302 且带 next=/admin',
+               r1.status_code == 302 and 'next=/admin' in (r1.headers.get('Location') or ''),
                f"{r1.status_code} {r1.headers.get('Location')}")
             if HU:
                 r2 = cu.get('/admin')
@@ -715,8 +717,8 @@ shutil.copy2(_orig_db, _tmpdb)
 _M.DB_PATH = _tmpdb
 try:
     cg = app.test_client()                      # 独立 client（C14 教训：身份别共用 client）
-    _t = (cg.post('/api/login', json={'username': ADMIN[0], 'password': ADMIN[1]}).get_json() or {}).get('token')
-    HG = {'X-Sup-Token': _t}
+    forest_login(cg, ADMIN[0])
+    HG = {'X-Sup-Token': 'session'}
 
     g0 = cg.get('/admin/api/sync/settings', headers=HG).get_json() or {}
     if not g0.get('ready'):

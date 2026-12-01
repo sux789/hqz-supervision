@@ -39,6 +39,7 @@ sys.path.insert(0, str(BASE))
 
 import main as _M  # noqa: E402
 from main import create_app  # noqa: E402
+from forest_fixture import config as forest_config, login as forest_login  # noqa: E402
 
 ADMIN = ('雷华雄', 'lhx123')
 
@@ -407,13 +408,10 @@ def main():
         print('  ⏭  找不到 v2 模板（tpl-人工造林-验收流程模板.xlsx）→ 整段 SKIP')
         return 0
 
-    app = create_app()
+    app = create_app(test_config=forest_config())
     cli = app.test_client()
-    r = cli.post('/api/login', json={'username': ADMIN[0], 'password': ADMIN[1]})
-    tok = (r.get_json() or {}).get('token', '')
-    if r.status_code != 200 or not tok:
-        print(f'  ⏭  管理员登录失败（HTTP {r.status_code}，可能改过密码）→ 整段 SKIP')
-        return 0
+    forest_login(cli, ADMIN[0])
+    tok = 'session'
     H = {'X-Sup-Token': tok}
 
     buf = io.BytesIO(TPL.read_bytes())

@@ -6,7 +6,8 @@
 > **不含调查专属业务**（无样地/GDB），行为由参数表驱动，换一类 Excel 尽量不改代码。
 
 - **线上**：<https://forest.bibook.top/supervision（网关挂载，跳转必须> `window.SUP_BASE`）
-- **本地**：`bash tools/dev.sh start` → <http://127.0.0.1:8720（雷华雄> / lhx123）
+- **本地**：`bash tools/dev.sh start` → http://127.0.0.1:8720 （默认免登录，本地调试/admin；
+  线上账号统一走 forest-data 森林门户）
 - **版本**：业务 v0.33 ｜ 协作基 v0.34（`STATE.md` 为准）
 
 ## 三条命令

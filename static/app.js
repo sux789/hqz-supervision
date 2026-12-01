@@ -21,30 +21,27 @@ function toast(msg, isErr) {
   t._h = setTimeout(() => t.classList.add('hidden'), 2600);
 }
 
-/* ── 长期令牌（v0.15）：localStorage 持久，抗 WebView 进程被相机等挤掉 ── */
-function getToken() {
-  try { return localStorage.getItem('hqz_sup_token') || ''; } catch (e) { return ''; }
+/* ── 统一账号（v0.56）：登录态由 forest-data 的 session cookie 提供 ──
+   本应用不再持有 token：所有 fetch / 下载都同域自动带 cookie。
+   401 时跳森林门户登录，登出也走门户的 /forest/logout（统一清 Path=/ 的 cookie）。 */
+let LOGIN_URL = '/forest/login';
+let LOGOUT_URL = '/forest/logout';
+function setAuthUrls(login, logout) {
+  if (login) LOGIN_URL = login;
+  if (logout) LOGOUT_URL = logout;
 }
-function setToken(t) {
-  try { t ? localStorage.setItem('hqz_sup_token', t) : localStorage.removeItem('hqz_sup_token'); } catch (e) {}
-}
-/* 需要浏览器直接打开（下载/导出）的链接：把令牌挂到 query，服务端同样认 */
-function withToken(url) {
-  const t = getToken();
-  if (!t) return url;
-  return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(t);
-}
+/* 保留 withToken 调用点（flow.js 也在用）：cookie 同域自动携带，无需拼参数 */
+function withToken(url) { return url; }
 
 async function api(url, opt) {
-  // 401：会话过期/被清 → 明确提示（页面重载后会自动回到登录页，登录后 hash 仍在，会回到原小班）
-  const tok = getToken();
-  if (tok) {
-    opt = opt || {};
-    opt.headers = Object.assign({}, opt.headers || {}, { 'X-Sup-Token': tok });
-  }
   const r = await fetch((window.SUP_BASE || '') + url, opt);
-  if (r.status === 401) { toast('登录已过期，请重新登录', true); setToken(''); }
   const body = await r.json().catch(() => ({}));
+  if (r.status === 401) {
+    setAuthUrls(body.login_url, body.logout_url);
+    loggedIn = false;
+    show('login');
+    throw new Error(body.error || '请先登录');
+  }
   if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
   return body;
 }
@@ -119,35 +116,17 @@ function show(view) {
   };
 }
 
-/* ── 登录 ── */
-$('#loginForm').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  try {
-    const r = await api('/api/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: $('#loginUser').value, password: $('#loginPass').value }),
-    });
-    // 关键：登录不刷新页面，data-user 必须在此回写（否则验收联动/拍照人拿空用户名）
-    $('#whoami').dataset.user = r.user || $('#loginUser').value.trim();
-    if (r.token) setToken(r.token);      // 长期令牌（抗进程被杀；cookie 仍作后备）
-    // 从 /admin 被弹回登录页的（URL 带 ?next=admin）：登录后送回后台，别停在 App 首页
-    if (new URLSearchParams(location.search).get('next') === 'admin') {
-      if (r.role === 'admin') { location.href = (window.SUP_BASE || '') + '/admin'; return; }
-      history.replaceState(null, '', location.pathname + location.hash);   // 非管理员：去掉 next
-    }
-    boot();
-  } catch (err) {
-    $('#loginErr').textContent = err.message;
-  }
-});
+/* ── 登录 / 退出：统一走森林门户（本应用不再收密码） ── */
+$('#btnGoLogin').addEventListener('click', () => { location.href = LOGIN_URL; });
 
 $('#btnLogout').addEventListener('click', async () => {
-  await api('/api/logout', { method: 'POST' }).catch(() => {});
-  setToken('');                        // 令牌一并清除
-  // 退出后必须留在**本应用内**。跳 '/' 是网关首页（所有应用的入口），
-  // 用户会掉进别的应用、拿本应用账号反复试密码（2026-09-14 何明星实测踩到此坑）
-  location.href = (window.SUP_BASE || '') + '/';
+  try {
+    const r = await fetch((window.SUP_BASE || '') + '/api/logout', { method: 'POST' });
+    const d = await r.json().catch(() => ({}));
+    setAuthUrls(d.login_url, d.logout_url);
+  } catch (e) {}
+  // 登出必须走 forest-data：只有它能清掉 Path=/ 的 session cookie。
+  location.href = LOGOUT_URL;
 });
 
 /* ── 缓存：记住上次编辑位置（同 hqz-survey last_project 惯例） ── */
@@ -608,7 +587,7 @@ async function flushRowSave() {
 }
 
 /* 页面可能被卸载时的最后一搏：keepalive 请求在页面销毁后仍会发出。
-   不用 sendBeacon —— 它无法携带 X-Sup-Token 头，只能把令牌塞进 URL（会进网关访问日志）。
+   统一账号后不再有 X-Sup-Token 头 —— 同域 cookie 会随 fetch 自动带上。
    同时**先把草稿写盘**：万一这个请求也没发出去，下次启动/回到前台还能补交。 */
 function flushRowSaveUnloading() {
   clearTimeout(saveTimer); saveTimer = null;
@@ -617,9 +596,7 @@ function flushRowSaveUnloading() {
   pendingSave = null;
   if (!job) return;
   saveDraft(job);                               // 先落草稿，再尝试发送
-  const tok = getToken();
   const headers = { 'Content-Type': 'application/json' };
-  if (tok) headers['X-Sup-Token'] = tok;
   try {
     fetch((window.SUP_BASE || '') + `/api/workbooks/${job.wid}/rows/${job.ridx}`, {
       method: 'POST', headers, keepalive: true,
@@ -779,8 +756,8 @@ async function exportWorkbook(id, fallbackName) {
   toast('正在生成 Excel…');
   try {
     const url = withToken((window.SUP_BASE || '') + `/api/workbooks/${id}/export`);
-    const tok = getToken();
-    const resp = await fetch(url, tok ? { headers: { 'X-Sup-Token': tok } } : {});
+    const resp = await fetch(url);      // 同域 cookie 自动携带登录态
+    if (resp.status === 401) throw new Error('登录状态失效，请重新登录森林门户后再导出');
     if (!resp.ok) throw new Error('服务端返回 ' + resp.status);
     const ctype = resp.headers.get('Content-Type') || '';
     // 网关/登录页拦截时会返回 HTML（线上首次或会话失效），必须识别出来，别存成假的 xlsx
@@ -1296,49 +1273,7 @@ async function handlePhoto(file, onDone) {
   }
 }
 
-/* ── 修改密码（v0.21）：点右上角用户名打开；仅能改自己（管理员改他人走后台） ── */
-function openPwdDialog() {
-  const who = $('#whoami').dataset.user || '';
-  if (!who) { toast('请先登录', true); return; }
-  $('#pwdWho').textContent = who;
-  ['#pwdOld', '#pwdNew', '#pwdNew2'].forEach((sel) => { $(sel).value = ''; });
-  $('#pwdMsg').textContent = '';
-  $('#pwdMask').classList.remove('hidden');
-  $('#pwdOld').focus();
-}
-
-$('#whoami').addEventListener('click', openPwdDialog);
-$('#pwdCancel').addEventListener('click', () => $('#pwdMask').classList.add('hidden'));
-$('#pwdMask').addEventListener('click', (e) => {
-  if (e.target === $('#pwdMask')) $('#pwdMask').classList.add('hidden');
-});
-
-async function submitPwdChange() {
-  const oldPwd = $('#pwdOld').value;
-  const n1 = $('#pwdNew').value.trim();
-  const n2 = $('#pwdNew2').value.trim();
-  const msg = $('#pwdMsg');
-  msg.textContent = '';
-  if (!oldPwd) { msg.textContent = '请输入原密码'; return; }
-  if (n1.length < 4) { msg.textContent = '新密码至少 4 位'; return; }
-  if (n1 !== n2) { msg.textContent = '两次输入的新密码不一致'; return; }
-  if (n1 === oldPwd) { msg.textContent = '新密码不能与原密码相同'; return; }
-  try {
-    const r = await api('/api/password', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ old_password: oldPwd, new_password: n1 }),
-    });
-    if (r.token) setToken(r.token);      // 本机换用新令牌：无需重新登录
-    $('#pwdMask').classList.add('hidden');
-    toast('密码已修改（本机保持登录；其他同事不受影响）');
-  } catch (err) {
-    msg.textContent = err.message;
-  }
-}
-
-$('#pwdSave').addEventListener('click', submitPwdChange);
-['#pwdOld', '#pwdNew', '#pwdNew2'].forEach((sel) =>
-  $(sel).addEventListener('keydown', (e) => { if (e.key === 'Enter') submitPwdChange(); }));
+/* ── 修改密码：统一在森林门户（forest.bibook.top/forest），本应用不提供入口 ── */
 
 /* ── 视频（v0.11）：手机端边录边压 + **只存手机本地（不上传、不入云）** ──
    点「🎬 视频」直接开始录制；录音权限未在 APK 声明，故无声；停止后保存到手机并记本机提示。
@@ -1953,17 +1888,24 @@ ${seg}
 /* ── 启动 ── */
 async function boot() {
   try {
-    const me = await api('/api/me');      // 令牌或 cookie 任一有效即可
+    const me = await api('/api/me');      // 未登录也回 200：user=None + login_url
+    setAuthUrls(me.login_url, me.logout_url);
+    if (!me.user) {
+      loggedIn = false;
+      show('login');
+      return;
+    }
     loggedIn = true;
     $('#whoami').dataset.user = me.user || '';
     $('#whoami').textContent = me.user || '';
+    window.__supUser = me.user || '';
     await route();
     ensurePermissionsUpfront();           // 登录后一次性申请权限（见函数注释）
     await submitDraftIfAny();             // v0.28：补交上次没送出去的草稿（进程被杀/切后台丢包）
     await recoverPendingVideo();          // 相机返回导致页面重载时，补记录像结果
     await attachTrack();                 // 轨迹：附着原生卫星跟踪（drain 回填 + 实时流）
   } catch (e) {
-    setToken('');
+    loggedIn = false;
     show('login');
   }
 }

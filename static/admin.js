@@ -11,11 +11,9 @@ function toast(msg, isErr) {
   t._h = setTimeout(() => t.classList.add('hidden'), 2600);
 }
 
-function getToken() { try { return localStorage.getItem('hqz_sup_token') || ''; } catch (e) { return ''; } }
-function withToken(url) {
-  const t = getToken();
-  return t ? url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(t) : url;
-}
+/* 统一账号（v0.56）：登录态 = forest-data 的 session cookie（同域自动携带），
+   前端不再持有令牌；401 直接跳森林门户登录并带上本页 next。 */
+function withToken(url) { return url; }
 
 /* v0.22：云同步 / 用户管理 两张卡片被临时注释掉后，对应 DOM 不存在；
    用 on() 包一层，元素缺失就跳过，避免整个后台脚本在空元素上报错。 */
@@ -25,9 +23,12 @@ function on(sel, ev, fn) {
 }
 
 async function api(url, opt) {
-  const tok = getToken();
-  if (tok) { opt = opt || {}; opt.headers = Object.assign({}, opt.headers || {}, { 'X-Sup-Token': tok }); }
   const r = await fetch((window.SUP_BASE || '') + url, opt);
+  if (r.status === 401) {
+    const body = await r.json().catch(() => ({}));
+    location.href = body.login_url || '/forest/login';
+    throw new Error('请先登录');
+  }
   const body = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
   return body;
@@ -558,39 +559,7 @@ on('#btnSyncRetry', 'click', async () => {
   } catch (err) { toast(err.message, true); }
 });
 
-/* ── 用户管理（v0.21）：管理员重置他人密码 ── */
-async function loadUsers() {
-  if (!$('#tblUsers')) return;             // 卡片被注释掉 → 直接返回
-  const data = await api('/admin/api/users');
-  const tb = $('#tblUsers tbody');
-  tb.innerHTML = '';
-  for (const u of data.users) {
-    const tr = document.createElement('tr');
-    tr.innerHTML = `<td>${escape(u.username)}</td>
-      <td>${u.role === 'admin' ? '管理员' : '普通用户'}</td>
-      <td><input type="text" placeholder="输入新密码" data-u="${escape(u.username)}" style="width:100%;padding:6px 8px;border:1px solid #d4d9de;border-radius:6px;"></td>
-      <td><button class="btn" data-reset="${escape(u.username)}">重置</button></td>`;
-    tb.appendChild(tr);
-  }
-  tb.querySelectorAll('button[data-reset]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const name = btn.getAttribute('data-reset');
-      const input = tb.querySelector(`input[data-u="${CSS.escape(name)}"]`);
-      const pwd = (input.value || '').trim();
-      $('#usersMsg').textContent = '';
-      if (pwd.length < 4) { $('#usersMsg').textContent = '新密码至少 4 位'; return; }
-      if (!confirm(`确定把「${name}」的密码重置为「${pwd}」？该用户需用新密码重新登录。`)) return;
-      try {
-        await api(`/admin/api/users/${encodeURIComponent(name)}/password`, {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ new_password: pwd }),
-        });
-        input.value = '';
-        toast(`${name} 的密码已重置`);
-      } catch (err) { $('#usersMsg').textContent = err.message; }
-    });
-  });
-}
+/* ── 账号管理：统一在森林门户，后台不再提供用户列表/重置密码 ── */
 
 on('#btnSyncRefresh', 'click', () => loadSyncStatus().catch((e) => toast(e.message, true)));
 
@@ -605,9 +574,13 @@ async function loadRunLogs() {
 on('#btnLogsRefresh', 'click', () => loadRunLogs().catch((e) => toast(e.message, true)));
 
 $('#btnLogout').addEventListener('click', async () => {
-  await api('/api/logout', { method: 'POST' }).catch(() => {});
-  // 同 app.js：留在本应用内，不要跳网关首页 '/'（会掉进别的应用）
-  location.href = (window.SUP_BASE || '') + '/';
+  let target = '/forest/logout';
+  try {
+    const r = await fetch((window.SUP_BASE || '') + '/api/logout', { method: 'POST' });
+    const d = await r.json().catch(() => ({}));
+    target = d.logout_url || target;
+  } catch (e) {}
+  location.href = target;      // 森林门户统一登出（清 Path=/ 的 cookie）
 });
 
 /* ── v0.48 填报进度（只读）────────────────────────────────────────
@@ -748,6 +721,5 @@ initProgress().catch((e) => { $('#prgMsg').textContent = '进度加载失败：'
 loadTracks().catch(() => {});
 loadLogs().catch(() => {});
 if ($('#syncQiniuAk')) loadSyncSettings().catch(() => {});     // 云同步卡片被注释则跳过
-if ($('#tblUsers')) loadUsers().catch(() => {});               // 用户管理卡片被注释则跳过
 if ($('#syncCounts')) loadSyncStatus().catch(() => {});
 if ($('#preAppLog')) loadRunLogs().catch((e) => { $('#preAppLog').textContent = '加载失败：' + e.message; });

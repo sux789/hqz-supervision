@@ -29,6 +29,7 @@ import openpyxl  # noqa: E402
 
 import main as _M  # noqa: E402
 from main import create_app  # noqa: E402
+from forest_fixture import config as forest_config, login as forest_login  # noqa: E402
 
 DOC = BASE / 'data' / '验收流程设计' / '流程配置-业务专家填写版.xlsx'
 TPL = BASE / 'data' / '验收流程设计' / '造林项目-验收模板-含验收流程.xlsx'
@@ -58,13 +59,10 @@ def build_workbook():
 
 
 def main():
-    app = create_app()
+    app = create_app(test_config=forest_config())
     cli = app.test_client()
-    r = cli.post('/api/login', json={'username': ADMIN[0], 'password': ADMIN[1]})
-    tok = (r.get_json() or {}).get('token', '')
-    if r.status_code != 200 or not tok:
-        print(f'  ⏭  管理员登录失败（HTTP {r.status_code}，可能改过密码）→ 整段 SKIP')
-        return 0
+    forest_login(cli, ADMIN[0])
+    tok = 'session'
     H = {'X-Sup-Token': tok}
 
     wb_buf = build_workbook()

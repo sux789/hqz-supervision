@@ -41,19 +41,18 @@
   <!-- jsuites/jspreadsheet 自托管（国内 jsdelivr CDN 不可靠，曾致网格页白屏） -->
   <link rel="stylesheet" href="{{ url_for('static', filename='vendor/jsuites.min.css') }}">
   <link rel="stylesheet" href="{{ url_for('static', filename='vendor/jspreadsheet.min.css') }}">
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=0.55.0">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=0.56.1">
 </head>
 <body>
-  <!-- 登录 -->
+  <!-- 登录：账号统一到 forest-data 森林门户（v0.56），本页不再收密码 -->
   <div id="viewLogin" class="center-wrap hidden">
-    <form id="loginForm" class="login-card">
+    <div class="login-card">
       <h1>网格填表</h1>
       <p class="muted">监理验收 · 中幼林抚育</p>
-      <input id="loginUser" placeholder="用户名" autocomplete="username" required>
-      <input id="loginPass" type="password" placeholder="密码" autocomplete="current-password" required>
-      <button type="submit" class="btn primary">登录</button>
+      <p class="muted">账号已统一到森林门户，请使用门户账号登录。</p>
+      <button id="btnGoLogin" class="btn primary" type="button">去登录</button>
       <div id="loginErr" class="err"></div>
-    </form>
+    </div>
   </div>
 
   <!-- 主体：工作簿列表 / 小班列表 / 小班详情 -->
@@ -100,22 +99,6 @@
   </div>
 
   <input type="file" id="photoInput" accept="image/*" capture="environment" hidden>
-
-  <!-- 修改密码弹层（v0.21）：点右上角用户名打开，仅本人可改自己 -->
-  <div id="pwdMask" class="album-mask hidden">
-    <div class="pwd-panel">
-      <b>修改密码 · <span id="pwdWho"></span></b>
-      <label>原密码<input id="pwdOld" type="password" autocomplete="current-password" placeholder="当前密码"></label>
-      <label>新密码（至少 4 位）<input id="pwdNew" type="password" autocomplete="new-password" placeholder="新密码"></label>
-      <label>确认新密码<input id="pwdNew2" type="password" autocomplete="new-password" placeholder="再输一次"></label>
-      <div class="pwd-btns">
-        <button id="pwdSave" class="btn primary">保存</button>
-        <button id="pwdCancel" class="btn ghost">取消</button>
-      </div>
-      <div id="pwdMsg" class="err"></div>
-      <div class="muted" style="font-size:12px;">改完密码后本机无需重新登录；其他同事的登录状态不受影响。</div>
-    </div>
-  </div>
 
   <!-- 系统相机录制兜底（v0.12）：本机 WebView 不支持 MP4 录制时走这里，硬件 H.264 → 必播 -->
   <input type="file" id="videoInput" accept="video/*" capture="camcorder" hidden>
@@ -170,7 +153,7 @@
   <script src="{{ url_for('static', filename='vendor/piexif.js') }}"></script>
   <script src="{{ url_for('static', filename='photo_exif.js') }}"></script>
   <!-- ?v= 版本号熔断：静态 JS 更新后 WebView/浏览器强制拉新（曾致 APK 端验收联动代码不生效） -->
-  <script src="{{ url_for('static', filename='app.js') }}?v=0.55.0"></script>
-  <script src="{{ url_for('static', filename='flow.js') }}?v=0.55.0"></script>
+  <script src="{{ url_for('static', filename='app.js') }}?v=0.56.1"></script>
+  <script src="{{ url_for('static', filename='flow.js') }}?v=0.56.1"></script>
 </body>
 </html>

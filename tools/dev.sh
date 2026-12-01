@@ -40,7 +40,9 @@ case "${1:-status}" in
     fi
     PY="$(pick_py)"
     echo "启动: ${PY} main.py（日志 ${OUT}）"
-    nohup "${PY}" main.py > "${OUT}" 2>&1 &
+    # 本地没有 forest-data 服务：默认免登录（admin，仅 127.0.0.1 调试用）。
+    # 要测真实账号，先起 forest-data 并置空 SUP_LOCAL_USER。
+    SUP_LOCAL_USER="${SUP_LOCAL_USER-本地调试}" nohup "${PY}" main.py > "${OUT}" 2>&1 &
     for _ in $(seq 1 30); do
       sleep 0.5
       if health; then echo "✅ 已就绪 → ${URL}"; exit 0; fi
